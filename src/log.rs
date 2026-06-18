@@ -153,8 +153,11 @@ impl LogSink {
 /// The leading `<N>` is the syslog priority (facility LOG_DAEMON=3 << 3 | level).
 pub fn kmsg(level: KLevel, msg: &str) {
     let prio = (3u8 << 3) | (level as u8); // LOG_DAEMON facility
-    // A single write() is delivered as one atomic record by the kmsg device.
+    // The kmsg device treats every write() as one record, so the whole line
+    // MUST go out in a single write_all — a `write!`/format that flushes in
+    // chunks would fragment into several garbled records.
     if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
-        let _ = write!(f, "<{prio}>kinit: {msg}");
+        let record = format!("<{prio}>kinit: {msg}");
+        let _ = f.write_all(record.as_bytes());
     }
 }
