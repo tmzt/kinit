@@ -1,0 +1,200 @@
+#!/bin/sh
+# Boot-test kinit as PID 1 on ARMv7 hard-float (armhf) under QEMU.
+#
+# Builds an initramfs from the Alpine armv7 minirootfs with the statically
+# linked kinit binary as /init, plus a sample /etc/kinit.d tree and a self-test
+# daemon that triggers a clean reboot. Boots it on QEMU's `virt` board and
+# scans the serial log for the expected boot milestones.
+#
+# Requirements: qemu-system-arm, cargo-zigbuild + zig, curl, cpio, gzip.
+# No KVM needed (ARM-on-x86 runs under TCG). No root required to build the
+# image; QEMU runs unprivileged.
+#
+# Usage: test/qemu-armhf.sh [--interactive]
+#   default      automated: boots, self-tests, reboots, prints PASS/FAIL
+#   --interactive drops you on the guest serial console (Ctrl-A X to quit QEMU)
+
+set -eu
+
+# --- configuration ---------------------------------------------------------
+ARCH=armv7
+TRIPLE=armv7-unknown-linux-musleabihf
+MIRROR=https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/$ARCH
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$ROOT/target/qemu-armhf
+CACHE=$WORK/cache
+KINIT=$ROOT/target/$TRIPLE/release/kinit
+INTERACTIVE=${1:-}
+
+mkdir -p "$CACHE" "$WORK"
+
+# --- 1. build the armv7 binary --------------------------------------------
+if [ ! -x "$KINIT" ]; then
+    echo ">>> building $TRIPLE (cargo zigbuild)"
+    ( cd "$ROOT" && cargo zigbuild --release --target "$TRIPLE" )
+fi
+echo ">>> kinit binary: $(file -b "$KINIT" | cut -d, -f1-3)"
+
+# --- 2. fetch kernel + minirootfs (cached) ---------------------------------
+KERNEL=$CACHE/vmlinuz-lts
+if [ ! -f "$KERNEL" ]; then
+    echo ">>> downloading kernel (vmlinuz-lts)"
+    curl -fsSL "$MIRROR/netboot/vmlinuz-lts" -o "$KERNEL"
+fi
+
+ROOTFS_TGZ=$CACHE/minirootfs.tar.gz
+if [ ! -f "$ROOTFS_TGZ" ]; then
+    name=$(curl -fsSL "$MIRROR/" | grep -oE "alpine-minirootfs-[0-9.]+-$ARCH\.tar\.gz" | sort -u | tail -1)
+    echo ">>> downloading $name"
+    curl -fsSL "$MIRROR/$name" -o "$ROOTFS_TGZ"
+fi
+
+# --- 3. assemble the rootfs ------------------------------------------------
+RFS=$WORK/root
+rm -rf "$RFS"
+mkdir -p "$RFS"
+echo ">>> extracting minirootfs"
+# Exclude device nodes (we can't mknod unprivileged; kinit mounts devtmpfs).
+tar -C "$RFS" -xzf "$ROOTFS_TGZ" --exclude='dev/*' 2>/dev/null || \
+    tar -C "$RFS" -xzf "$ROOTFS_TGZ" --exclude='dev/*'
+
+install_kinit() {
+    mkdir -p "$RFS/sbin"
+    cp "$KINIT" "$RFS/sbin/kinit"
+    chmod 0755 "$RFS/sbin/kinit"
+    # Multi-call symlinks (relative so they resolve inside the initramfs).
+    ln -sf kinit "$RFS/sbin/init"
+    ln -sf kinit "$RFS/sbin/kinit-ctl"
+    ln -sf kinit "$RFS/sbin/kinit-run"
+    ln -sf kinit "$RFS/sbin/reboot"
+    ln -sf kinit "$RFS/sbin/halt"
+    ln -sf kinit "$RFS/sbin/poweroff"
+    ln -sf sbin/kinit "$RFS/init"   # kernel runs /init
+}
+install_kinit
+
+# Mountpoints kinit needs and the runtime tree.
+mkdir -p "$RFS/proc" "$RFS/sys" "$RFS/dev" "$RFS/run" \
+         "$RFS/var/log/kinit" "$RFS/var/run" "$RFS/root"
+
+# Hostname applied via sethostname(2).
+echo "kinit-armhf" > "$RFS/etc/hostname"
+
+# Pin the TTY allocator to the QEMU virt PL011 console.
+mkdir -p "$RFS/etc/kinit"
+echo "ttyAMA0" > "$RFS/etc/kinit/consoles"
+
+# --- sample sequential queue (numeric dirs) --------------------------------
+mkdir -p "$RFS/etc/kinit.d/00-core" "$RFS/etc/kinit.d/10-system"
+cat > "$RFS/etc/kinit.d/00-core/10-banner.sh" <<'EOF'
+#!/bin/sh
+echo "[seq] core: pid=$$ uid=$(id -u) hostname=$(cat /proc/sys/kernel/hostname)"
+echo "[seq] mounted filesystems:"; grep -E ' (proc|sysfs|devtmpfs|cgroup2|tmpfs) ' /proc/mounts || true
+EOF
+cat > "$RFS/etc/kinit.d/00-core/20-cgroup.sh" <<'EOF'
+#!/bin/sh
+echo "[seq] cgroup root contents:"; ls -1 /sys/fs/cgroup/kinit 2>/dev/null || echo "  (no cgroup2?)"
+EOF
+cat > "$RFS/etc/kinit.d/10-system/30-uname.sh" <<'EOF'
+#!/bin/sh
+uname -a
+echo "[seq] system stage complete"
+EOF
+
+# --- sample parallel queue (alphabetic dirs) -------------------------------
+mkdir -p "$RFS/etc/kinit.d/network" "$RFS/etc/kinit.d/storage"
+cat > "$RFS/etc/kinit.d/network/10-lo.sh" <<'EOF'
+#!/bin/sh
+echo "[net] bringing up loopback"; ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null || true
+sleep 1; echo "[net] done"
+EOF
+cat > "$RFS/etc/kinit.d/storage/10-scan.sh" <<'EOF'
+#!/bin/sh
+echo "[storage] scanning"; sleep 1; echo "[storage] done"
+EOF
+
+# --- a managed daemon + the self-test that reboots the box -----------------
+mkdir -p "$RFS/etc/kinit/daemons"
+cat > "$RFS/etc/kinit/daemons/heartbeat" <<'EOF'
+#!/bin/sh
+# A trivial foreground daemon to exercise supervision + cgroup placement.
+while true; do echo "[heartbeat] $(date 2>/dev/null || echo tick)"; sleep 2; done
+EOF
+cat > "$RFS/etc/kinit/daemons/zz-selftest" <<'EOF'
+#!/bin/sh
+# Give the boot a few seconds to settle so the getty line logs in, dump the
+# login accounting + job-control state, then drive a clean shutdown through the
+# reboot applet -> IPC -> teardown.
+sleep 5
+{
+  echo "KINIT-SELFTEST: daemon up, pid=$$"
+  echo "KINIT-SELFTEST: utmp/wtmp:"
+  ls -l /var/run/utmp /var/log/wtmp 2>&1
+  # ut_line/ut_user are stored as ASCII; grep -a pulls them out of the binary.
+  echo "KINIT-SELFTEST-UTMP: $(grep -a -o -e ttyAMA0 -e root /var/run/utmp 2>/dev/null | sort -u | tr '\n' ' ')"
+  echo "KINIT-SELFTEST-WTMP: $(grep -a -o -e reboot -e root /var/log/wtmp 2>/dev/null | sort -u | tr '\n' ' ')"
+  echo "KINIT-SELFTEST-WHO: $(who 2>/dev/null || echo '(no who applet)')"
+  echo "KINIT-SELFTEST: triggering reboot via IPC"
+} > /dev/console 2>&1
+exec /sbin/reboot
+EOF
+chmod +x "$RFS"/etc/kinit.d/*/*.sh "$RFS"/etc/kinit/daemons/*
+
+# --- 4. pack the initramfs -------------------------------------------------
+IMG=$WORK/initramfs-kinit.gz
+echo ">>> packing initramfs"
+( cd "$RFS" && find . | cpio -o -H newc --quiet | gzip -9 ) > "$IMG"
+echo ">>> initramfs: $(du -h "$IMG" | cut -f1)"
+
+# --- 5. boot under QEMU ----------------------------------------------------
+# NB: -append must be ONE argument; POSIX sh has no arrays, so we quote it
+# explicitly rather than word-splitting a packed command string.
+APPEND="console=ttyAMA0 rdinit=/init loglevel=6"
+
+if [ "$INTERACTIVE" = "--interactive" ]; then
+    echo ">>> interactive boot (Ctrl-A then X to quit QEMU)"
+    exec qemu-system-arm \
+        -machine virt -cpu cortex-a7 -smp 2 -m 512 \
+        -kernel "$KERNEL" -initrd "$IMG" \
+        -append "$APPEND" -nic none -no-reboot -nographic
+fi
+
+LOG=$WORK/boot.log
+echo ">>> booting (automated, 120s cap) -> $LOG"
+timeout 120 qemu-system-arm \
+    -machine virt -cpu cortex-a7 -smp 2 -m 512 \
+    -kernel "$KERNEL" -initrd "$IMG" \
+    -append "$APPEND" -nic none -no-reboot -nographic 2>&1 | tee "$LOG" || true
+
+# --- 6. evaluate -----------------------------------------------------------
+echo
+echo "================ boot evaluation ================"
+pass=0 fail=0
+check() {
+    if grep -qE "$2" "$LOG"; then echo "  PASS  $1"; pass=$((pass+1));
+    else echo "  FAIL  $1"; fail=$((fail+1)); fi
+}
+check "kinit reached early init"        'kinit early init'
+check "mounted /proc"                   'mounted proc on /proc|already mounted on /proc'
+check "cgroup supervisor root created"  'supervisor cgroup'
+check "hostname applied"                "hostname set to 'kinit-armhf'"
+check "sequential queue ran"            '00-core/10-banner.sh'
+check "parallel groups ran"             "group '(network|storage)'"
+check "daemon supervised"               'daemon .heartbeat. up'
+check "reached supervisor listener"     'supervisor listener|system ready'
+check "self-test fired"                 'KINIT-SELFTEST'
+check "utmp login accounting"           'KINIT-SELFTEST-UTMP:.*(ttyAMA0|root)'
+check "wtmp boot+login records"         'KINIT-SELFTEST-WTMP:.*(reboot|root)'
+check "teardown began"                  'teardown:|teardown initiated'
+check "cgroup.kill executed"            'cgroup.kill'
+check "root remount RO attempted"       'remounted / read-only|remount / (read-only|ro) failed'
+check "reboot syscall issued"           'issuing reboot|reboot: Restarting system'
+# Job control is enabled iff busybox ash did NOT print its "turned off" warning.
+if grep -q 'job control turned off' "$LOG"; then
+    echo "  FAIL  job control on tty line (ash reports it off)"; fail=$((fail+1))
+else
+    echo "  PASS  job control on tty line (no 'turned off' warning)"; pass=$((pass+1))
+fi
+echo "================================================="
+echo "PASS=$pass FAIL=$fail"
+[ "$fail" -eq 0 ] && echo "RESULT: OK" || echo "RESULT: DEGRADED (see $LOG)"
