@@ -13,12 +13,12 @@
 //!     sane defaults, claim it as the controlling terminal with
 //!     `TIOCSCTTY`, and exec the shell.
 
-use std::ffi::CString;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::log::{self, Status};
+use crate::passwd;
 use crate::proc::{self, ChildOps};
 use crate::sys;
 use crate::utmp;
@@ -133,23 +133,29 @@ fn allocator_loop(name: &str) {
         return;
     }
 
-    // Pre-build the login shell once; reused across every respawn. We exec
-    // `/bin/sh` with argv[0] == "-sh" so it behaves as a login shell.
-    let prog = match CString::new("/bin/sh") {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let argv = match CString::new("-sh") {
-        Ok(c) => vec![c],
-        Err(_) => return,
-    };
+    // Resolve the login shell + environment from the passwd database (root for
+    // the console getty), reused across every respawn. The shell is exec'd as a
+    // login shell: argv[0] carries a leading '-' (e.g. "-bash").
+    let login = passwd::login(0);
     let (_env, envp) = proc::build_env(&[
         ("PATH", "/sbin:/usr/sbin:/bin:/usr/bin"),
         ("TERM", if kind == Kind::Serial { "vt100" } else { "linux" }),
-        ("HOME", "/root"),
-        ("USER", "root"),
-        ("LOGNAME", "root"),
+        ("HOME", &login.home),
+        ("USER", &login.name),
+        ("LOGNAME", &login.name),
+        ("SHELL", &login.path),
     ]);
+    let prog = login.prog;
+    let argv = vec![login.arg0];
+    let user = login.name;
+    log::console(
+        Status::Info,
+        &format!(
+            "tty {name}: login shell {} as {}",
+            prog.to_string_lossy(),
+            argv[0].to_string_lossy()
+        ),
+    );
 
     while !stopping() {
         let fd = match open_console(&dev, kind) {
@@ -177,8 +183,8 @@ fn allocator_loop(name: &str) {
             Ok(child) => {
                 // Parent does not need the device fd while the shell owns it.
                 unsafe { libc::close(fd) };
-                // Login accounting: a root session opened on this line.
-                utmp::login(&base, "root", child.pid);
+                // Login accounting: a session opened on this line.
+                utmp::login(&base, &user, child.pid);
                 let exit = child.slot.wait();
                 utmp::logout(&base, child.pid);
                 log::console(Status::Info, &format!("tty {name}: shell exited ({exit:?}), respawning"));

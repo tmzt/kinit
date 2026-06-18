@@ -84,6 +84,13 @@ echo "kinit-armhf" > "$RFS/etc/hostname"
 mkdir -p "$RFS/etc/kinit"
 echo "ttyAMA0" > "$RFS/etc/kinit/consoles"
 
+# Only a *login* shell sources /etc/profile, so this line appearing on the
+# console proves the shell was exec'd with a dashed argv[0]. $0 shows it, and
+# we echo the shell kinit picked out of /etc/passwd.
+cat > "$RFS/etc/profile" <<'EOF'
+echo "KINIT-LOGIN: argv0=$0 user=$(id -un 2>/dev/null) passwd-shell=$(grep '^root:' /etc/passwd | cut -d: -f7)"
+EOF
+
 # --- sample sequential queue (numeric dirs) --------------------------------
 mkdir -p "$RFS/etc/kinit.d/00-core" "$RFS/etc/kinit.d/10-system"
 cat > "$RFS/etc/kinit.d/00-core/10-banner.sh" <<'EOF'
@@ -183,6 +190,8 @@ check "parallel groups ran"             "group '(network|storage)'"
 check "daemon supervised"               'daemon .heartbeat. up'
 check "reached supervisor listener"     'supervisor listener|system ready'
 check "self-test fired"                 'KINIT-SELFTEST'
+check "login shell from passwd"         'tty ttyAMA0: login shell /bin/.* as -'
+check "login profile sourced (-argv0)"  'KINIT-LOGIN: argv0=-'
 check "utmp login accounting"           'KINIT-SELFTEST-UTMP:.*(ttyAMA0|root)'
 check "wtmp boot+login records"         'KINIT-SELFTEST-WTMP:.*(reboot|root)'
 check "teardown began"                  'teardown:|teardown initiated'

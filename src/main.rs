@@ -14,6 +14,7 @@ mod exec;
 mod ipc;
 mod log;
 mod mount;
+mod passwd;
 mod proc;
 mod shutdown;
 mod supervise;
