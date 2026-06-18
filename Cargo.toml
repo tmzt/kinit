@@ -1,0 +1,24 @@
+[package]
+name = "kinit"
+version = "0.1.0"
+edition = "2021"
+description = "An ultra-fast, single-binary, multi-call init system for small embedded hardware (musl)."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "kinit"
+path = "src/main.rs"
+
+[dependencies]
+# Raw syscall bindings only. No async runtime, no alloc-heavy frameworks.
+libc = { version = "0.2", default-features = false }
+
+# Size-first release profile. The binary is meant to be statically linked
+# against musl and stripped to fit a constrained flash/initramfs budget.
+[profile.release]
+opt-level = "z"      # optimize aggressively for size
+lto = "fat"          # whole-program LTO collapses the module boundaries
+codegen-units = 1    # maximize cross-module inlining at the cost of build time
+panic = "abort"      # no unwinding tables; a panic in PID 1 is fatal anyway
+strip = "symbols"    # drop the symbol table from the shipped artifact
+overflow-checks = false
