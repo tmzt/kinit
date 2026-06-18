@@ -127,3 +127,25 @@ pub fn block_signal(signum: libc::c_int) -> io::Result<()> {
 pub fn read_file_opt(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
+
+/// System identification from `uname(2)`. Returns `(sysname, nodename,
+/// release, machine)` — i.e. the equivalent of `uname -s`, the hostname,
+/// `uname -r`, and `uname -m`.
+pub fn uname() -> (String, String, String, String) {
+    unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        if libc::uname(&mut u) != 0 {
+            return ("Linux".into(), String::new(), String::new(), String::new());
+        }
+        let field = |a: &[libc::c_char]| -> String {
+            let bytes: Vec<u8> = a.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        (
+            field(&u.sysname),
+            field(&u.nodename),
+            field(&u.release),
+            field(&u.machine),
+        )
+    }
+}

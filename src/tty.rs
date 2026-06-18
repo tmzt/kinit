@@ -179,6 +179,11 @@ fn allocator_loop(name: &str) {
             ctty: Some(0),
         };
 
+        // One-line welcome/identification banner before the shell prompt,
+        // in the conventional issue order: <sysname> <release> <machine> -
+        // <hostname> on <tty>.
+        emit_banner(fd, &base);
+
         match proc::spawn_prog(&prog, &argv, &envp, ops) {
             Ok(child) => {
                 // Parent does not need the device fd while the shell owns it.
@@ -270,6 +275,19 @@ fn configure_virtual(fd: RawFd) {
         let _ = libc::cfsetispeed(&mut tio, libc::B38400);
         let _ = libc::cfsetospeed(&mut tio, libc::B38400);
         let _ = libc::tcsetattr(fd, libc::TCSANOW, &tio);
+    }
+}
+
+/// Write a one-line system banner to the tty device before the login shell,
+/// e.g. `Linux 6.18.35 armv7l - kinit-armhf on ttyAMA0`. Sourced from
+/// `uname(2)` (which carries the hostname as `nodename`) plus the tty name.
+fn emit_banner(fd: RawFd, tty: &str) {
+    let (sysname, nodename, release, machine) = sys::uname();
+    let host = if nodename.is_empty() { "localhost".to_string() } else { nodename };
+    let line = format!("\r\n{sysname} {release} {machine} - {host} on {tty}\r\n\r\n");
+    let bytes = line.as_bytes();
+    unsafe {
+        libc::write(fd, bytes.as_ptr() as *const libc::c_void, bytes.len());
     }
 }
 
