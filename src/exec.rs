@@ -23,6 +23,7 @@ use std::thread::JoinHandle;
 
 use crate::log::{self, KLevel, LogSink, Status};
 use crate::proc::{self, ChildOps, Exit};
+use crate::status::{self, UnitState};
 
 pub const KINIT_D: &str = "/etc/kinit.d";
 
@@ -157,6 +158,7 @@ pub fn run_sequential_queue() {
         return;
     }
 
+    status::seq_register(&units.iter().map(|u| u.key.clone()).collect::<Vec<_>>());
     log::ensure_log_dir();
     let mut sink = match LogSink::messages() {
         Ok(s) => s,
@@ -173,7 +175,9 @@ pub fn run_sequential_queue() {
 
     for unit in &units {
         sink.line(&format!(">>> START {}", unit.key));
+        status::seq_set(&unit.key, UnitState::Running);
         let exit = run_one(unit, log_fd, null_fd, &envp);
+        status::seq_set(&unit.key, UnitState::from_exit(exit));
         match exit {
             Exit::Code(0) => {
                 log::console(Status::Ok, &unit.key);
@@ -234,6 +238,8 @@ fn run_group(group: &str, dir: &Path) {
         return;
     }
 
+    status::group_register(group, &units.iter().map(|u| u.key.clone()).collect::<Vec<_>>());
+
     let mut sink = match LogSink::group(group) {
         Ok(s) => s,
         Err(e) => {
@@ -248,7 +254,9 @@ fn run_group(group: &str, dir: &Path) {
     sink.line(&format!("=== group '{group}' starting {} unit(s) ===", units.len()));
     for unit in &units {
         sink.line(&format!(">>> START {}", unit.key));
+        status::group_unit(group, &unit.key, UnitState::Running);
         let exit = run_one(unit, log_fd, null_fd, &envp);
+        status::group_unit(group, &unit.key, UnitState::from_exit(exit));
         match exit {
             Exit::Code(0) => sink.line(&format!("<<< OK    {}", unit.key)),
             Exit::Code(c) => {
@@ -261,5 +269,6 @@ fn run_group(group: &str, dir: &Path) {
             }
         }
     }
+    status::group_complete(group);
     log::console(Status::Ok, &format!("group '{group}' complete"));
 }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use crate::log::{self, KLevel, LogSink, Status};
 use crate::mount::CGROUP_ROOT;
 use crate::proc::{self, ChildOps, Exit};
+use crate::status::{self, DaemonState};
 
 pub const DAEMON_DIR: &str = "/etc/kinit/daemons";
 pub const PID_DIR: &str = "/run/kinit";
@@ -121,8 +122,11 @@ fn supervise(daemon: &Daemon) {
     // Flood guard: count restarts inside a sliding window.
     let mut window_start = None::<Instant>;
     let mut restarts_in_window = 0u32;
+    let mut total_restarts = 0u32;
     const WINDOW: Duration = Duration::from_secs(60);
     const MAX_RESTARTS: u32 = 5;
+
+    status::daemon_set(&daemon.name, DaemonState::Starting, -1, 0);
 
     let (_env, envp) = proc::build_env(&[
         ("PATH", "/sbin:/usr/sbin:/bin:/usr/bin"),
@@ -139,6 +143,7 @@ fn supervise(daemon: &Daemon) {
             Ok(c) => vec![c],
             Err(_) => {
                 log::console(Status::Fail, &format!("daemon '{}': bad exec path", daemon.name));
+                status::daemon_set(&daemon.name, DaemonState::Down, -1, total_restarts);
                 return;
             }
         };
@@ -155,6 +160,7 @@ fn supervise(daemon: &Daemon) {
             Err(e) => {
                 log::console(Status::Fail, &format!("daemon '{}' spawn failed: {e}", daemon.name));
                 log::kmsg(KLevel::Err, &format!("daemon {} spawn failed: {e}", daemon.name));
+                status::daemon_set(&daemon.name, DaemonState::Down, -1, total_restarts);
                 return;
             }
         };
@@ -165,6 +171,7 @@ fn supervise(daemon: &Daemon) {
         if let Some(s) = sink.as_mut() {
             s.line(&format!("[supervisor] started pid={} policy={}", child.pid, policy_name(daemon.policy)));
         }
+        status::daemon_set(&daemon.name, DaemonState::Up, child.pid, total_restarts);
         log::console(Status::Ok, &format!("daemon '{}' up (pid {})", daemon.name, child.pid));
 
         // Foreground: block until it exits.
@@ -184,9 +191,11 @@ fn supervise(daemon: &Daemon) {
             s.line(&format!("[supervisor] exited {exit:?} restart={restart}"));
         }
         if !restart {
+            status::daemon_set(&daemon.name, DaemonState::Stopped, -1, total_restarts);
             log::console(Status::Info, &format!("daemon '{}' stopped ({exit:?})", daemon.name));
             return;
         }
+        total_restarts += 1;
 
         // Flood guard accounting.
         let now = Instant::now();
@@ -200,6 +209,7 @@ fn supervise(daemon: &Daemon) {
             }
         }
         if restarts_in_window > MAX_RESTARTS {
+            status::daemon_set(&daemon.name, DaemonState::CrashLoop, -1, total_restarts);
             log::console(Status::Fail, &format!("daemon '{}' crash-looping; backing off 30s", daemon.name));
             log::kmsg(KLevel::Crit, &format!("daemon {} crash-looping; throttled", daemon.name));
             std::thread::sleep(Duration::from_secs(30));

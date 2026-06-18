@@ -141,6 +141,8 @@ sleep 5
   echo "KINIT-SELFTEST-UTMP: $(grep -a -o -e ttyAMA0 -e root /var/run/utmp 2>/dev/null | sort -u | tr '\n' ' ')"
   echo "KINIT-SELFTEST-WTMP: $(grep -a -o -e reboot -e root /var/log/wtmp 2>/dev/null | sort -u | tr '\n' ' ')"
   echo "KINIT-SELFTEST-WHO: $(who 2>/dev/null || echo '(no who applet)')"
+  echo "KINIT-SELFTEST-STATUS:"
+  /sbin/kinit-ctl status 2>&1
   echo "KINIT-SELFTEST: triggering reboot via IPC"
 } > /dev/console 2>&1
 exec /sbin/reboot
@@ -194,6 +196,9 @@ check "login shell from passwd"         'tty ttyAMA0: login shell /bin/.* as -'
 check "login profile sourced (-argv0)"  'KINIT-LOGIN: argv0=-'
 check "utmp login accounting"           'KINIT-SELFTEST-UTMP:.*(ttyAMA0|root)'
 check "wtmp boot+login records"         'KINIT-SELFTEST-WTMP:.*(reboot|root)'
+check "ctl status: header"              'PID 1 = '
+check "ctl status: group tree"          '(network|storage) \(complete\)'
+check "ctl status: daemon tree"         'restarts [0-9]'
 check "teardown began"                  'teardown:|teardown initiated'
 check "cgroup.kill executed"            'cgroup.kill'
 check "root remount RO attempted"       'remounted / read-only|remount / (read-only|ro) failed'

@@ -17,6 +17,7 @@ mod mount;
 mod passwd;
 mod proc;
 mod shutdown;
+mod status;
 mod supervise;
 mod sys;
 mod tty;
@@ -259,13 +260,23 @@ fn print_status() -> i32 {
     match Channel::open_client() {
         Ok(ch) => {
             let cb = ch.cb();
-            println!("kinit PID 1: {}", cb.pid1.load(Ordering::Relaxed));
-            println!("protocol version: {}", cb.version.load(Ordering::Relaxed));
-            println!("seq/ack: {}/{}", cb.seq.load(Ordering::Relaxed), cb.ack.load(Ordering::Relaxed));
+            let color = unsafe { libc::isatty(1) } == 1;
+            let (b, r) = if color { ("\x1b[1m", "\x1b[0m") } else { ("", "") };
+            println!(
+                "{b}kinit{r} — PID 1 = {}, proto v{} (seq/ack {}/{})",
+                cb.pid1.load(Ordering::Relaxed),
+                cb.version.load(Ordering::Relaxed),
+                cb.seq.load(Ordering::Relaxed),
+                cb.ack.load(Ordering::Relaxed),
+            );
+            match status::render(color) {
+                Some(tree) => print!("{tree}"),
+                None => println!("(no unit status published yet)"),
+            }
             0
         }
         Err(e) => {
-            eprintln!("kinit-ctl: {e}");
+            eprintln!("kinit-ctl: cannot reach PID 1: {e}");
             1
         }
     }
