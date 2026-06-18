@@ -29,8 +29,11 @@ INTERACTIVE=${1:-}
 mkdir -p "$CACHE" "$WORK"
 
 # --- 1. build the armv7 binary --------------------------------------------
-if [ ! -x "$KINIT" ]; then
-    echo ">>> building $TRIPLE (cargo zigbuild)"
+# Always invoke cargo (it is incremental: a no-op in ~0.02s when nothing
+# changed) rather than gating on file existence, which would silently boot a
+# stale binary after a source edit. Set KINIT_SKIP_BUILD=1 to bypass.
+if [ "${KINIT_SKIP_BUILD:-}" != "1" ]; then
+    echo ">>> building $TRIPLE (cargo zigbuild; incremental)"
     ( cd "$ROOT" && cargo zigbuild --release --target "$TRIPLE" )
 fi
 echo ">>> kinit binary: $(file -b "$KINIT" | cut -d, -f1-3)"
