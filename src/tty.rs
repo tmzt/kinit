@@ -46,9 +46,11 @@ enum Kind {
 /// Serial/USB-style console name prefixes. Beyond the PC-style names, this
 /// includes the common ARM/embedded SoC UARTs — PL011 (`ttyAMA*`, used by the
 /// QEMU `virt` board and many SoCs), i.MX (`ttymxc*`), OMAP (`ttyO*`), Samsung
-/// (`ttySAC*`) — so kinit brings up a shell on real boards, not just PCs.
+/// (`ttySAC*`) — plus the USB **gadget** serial port (`ttyGS*`, exposed by a
+/// board running as a USB device via `g_serial`/configfs), so kinit brings up
+/// a shell on real boards and over USB-OTG console links, not just PCs.
 const SERIAL_PREFIXES: &[&str] = &[
-    "ttyS", "ttyUSB", "ttyACM", "ttyAMA", "ttymxc", "ttyO", "ttySAC", "ttyMV",
+    "ttyS", "ttyUSB", "ttyACM", "ttyGS", "ttyAMA", "ttymxc", "ttyO", "ttySAC", "ttyMV",
 ];
 
 /// Classify a resolved device by its basename.
