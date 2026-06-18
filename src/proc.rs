@@ -208,11 +208,27 @@ pub fn spawn(argv: &[CString], envp: &[*const libc::c_char], ops: ChildOps) -> i
     if argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
     }
+    spawn_prog(argv[0].as_c_str(), argv, envp, ops)
+}
+
+/// Like [`spawn`] but with an explicit program path distinct from `argv[0]`.
+/// This is what lets the TTY allocator exec a conventional **login shell** —
+/// program `/bin/sh` but `argv[0] = "-sh"` — so the shell sources the login
+/// profile and behaves as a session leader's interactive shell.
+pub fn spawn_prog(
+    prog: &std::ffi::CStr,
+    argv: &[CString],
+    envp: &[*const libc::c_char],
+    ops: ChildOps,
+) -> io::Result<Child> {
+    if argv.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
+    }
     // Build the NULL-terminated argv pointer array in the parent.
     let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
     argv_ptrs.push(std::ptr::null());
 
-    let prog = argv[0].as_ptr();
+    let prog = prog.as_ptr();
     let argv_ptr = argv_ptrs.as_ptr();
     let envp_ptr = envp.as_ptr();
 
