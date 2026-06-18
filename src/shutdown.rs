@@ -12,6 +12,7 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::ipc::Command;
@@ -19,12 +20,28 @@ use crate::log::{self, KLevel, Status};
 use crate::mount::{CGROUP_ROOT, SEED_FILE};
 use crate::sys;
 use crate::tty;
+use crate::utmp;
+
+/// Latched at the very start of teardown. Daemon supervisors consult
+/// [`stopping`] before respawning, so a killed daemon is not resurrected in
+/// the window between `cgroup.kill` and `reboot(2)`.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// True once teardown has begun.
+pub fn stopping() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
 
 /// Execute the full teardown for `cmd` (one of Reboot/Poweroff/Halt). This
 /// function does not return on success — it ends in the `reboot` syscall.
 pub fn teardown(cmd: Command) -> ! {
     log::banner(&format!("teardown: {cmd:?}"));
     log::kmsg(KLevel::Notice, &format!("teardown initiated: {cmd:?}"));
+
+    // 0. Latch the shutdown flag (stops daemon respawns) and record the
+    //    shutdown in wtmp while the filesystems are still writable.
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    utmp::shutdown();
 
     // 1. Stop the allocator and any further process spawning.
     tty::request_stop();
@@ -54,8 +71,14 @@ pub fn teardown(cmd: Command) -> ! {
         _ => libc::RB_AUTOBOOT,
     };
     log::kmsg(KLevel::Crit, "issuing reboot(2)");
-    unsafe {
-        libc::reboot(magic);
+    if unsafe { libc::getpid() } == 1 {
+        unsafe {
+            libc::reboot(magic);
+        }
+    } else {
+        // Safety net: never reboot the host from a KINIT_FORCE test run.
+        log::console(Status::Warn, "not PID 1; skipping real reboot(2) syscall");
+        std::process::exit(0);
     }
 
     // reboot only returns on failure (e.g. lacking CAP_SYS_BOOT). Park here.

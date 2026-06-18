@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::log::{self, Status};
 use crate::proc::{self, ChildOps};
 use crate::sys;
+use crate::utmp;
 
 /// Set once during teardown so the respawn loops drain and exit instead of
 /// spawning a fresh shell after the cgroup kill.
@@ -42,13 +43,17 @@ enum Kind {
     Unknown,
 }
 
+/// Serial/USB-style console name prefixes. Beyond the PC-style names, this
+/// includes the common ARM/embedded SoC UARTs — PL011 (`ttyAMA*`, used by the
+/// QEMU `virt` board and many SoCs), i.MX (`ttymxc*`), OMAP (`ttyO*`), Samsung
+/// (`ttySAC*`) — so kinit brings up a shell on real boards, not just PCs.
+const SERIAL_PREFIXES: &[&str] = &[
+    "ttyS", "ttyUSB", "ttyACM", "ttyAMA", "ttymxc", "ttyO", "ttySAC", "ttyMV",
+];
+
 /// Classify a resolved device by its basename.
 fn classify(devname: &str) -> Kind {
-    if devname == "console"
-        || devname.starts_with("ttyS")
-        || devname.starts_with("ttyUSB")
-        || devname.starts_with("ttyACM")
-    {
+    if devname == "console" || SERIAL_PREFIXES.iter().any(|p| devname.starts_with(p)) {
         return Kind::Serial;
     }
     if let Some(rest) = devname.strip_prefix("tty") {
@@ -126,8 +131,13 @@ fn allocator_loop(name: &str) {
         return;
     }
 
-    // Pre-build the shell argv/env once; reused across every respawn.
-    let argv = match CString::new("/bin/sh") {
+    // Pre-build the login shell once; reused across every respawn. We exec
+    // `/bin/sh` with argv[0] == "-sh" so it behaves as a login shell.
+    let prog = match CString::new("/bin/sh") {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let argv = match CString::new("-sh") {
         Ok(c) => vec![c],
         Err(_) => return,
     };
@@ -135,6 +145,8 @@ fn allocator_loop(name: &str) {
         ("PATH", "/sbin:/usr/sbin:/bin:/usr/bin"),
         ("TERM", if kind == Kind::Serial { "vt100" } else { "linux" }),
         ("HOME", "/root"),
+        ("USER", "root"),
+        ("LOGNAME", "root"),
     ]);
 
     while !stopping() {
@@ -151,16 +163,22 @@ fn allocator_loop(name: &str) {
             stdin: Some(fd),
             stdout: Some(fd),
             stderr: Some(fd),
+            // setsid + ctty give the shell a controlling terminal as session
+            // leader — the prerequisite for job control. We do this for BOTH
+            // serial and virtual lines: the device is opened O_NOCTTY so PID 1
+            // never acquires it, then the child claims fd 0 via TIOCSCTTY.
             setsid: true,
-            // Only the virtual-terminal path claims the controlling tty.
-            ctty: if kind == Kind::Virtual { Some(0) } else { None },
+            ctty: Some(0),
         };
 
-        match proc::spawn(&argv, &envp, ops) {
+        match proc::spawn_prog(&prog, &argv, &envp, ops) {
             Ok(child) => {
                 // Parent does not need the device fd while the shell owns it.
                 unsafe { libc::close(fd) };
+                // Login accounting: a root session opened on this line.
+                utmp::login(&base, "root", child.pid);
                 let exit = child.slot.wait();
+                utmp::logout(&base, child.pid);
                 log::console(Status::Info, &format!("tty {name}: shell exited ({exit:?}), respawning"));
             }
             Err(e) => {

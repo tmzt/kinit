@@ -19,6 +19,7 @@ mod shutdown;
 mod supervise;
 mod sys;
 mod tty;
+mod utmp;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -85,6 +86,9 @@ fn run_init() -> i32 {
 
     // ---- Stage 1: early synchronous bring-up ----
     mount::early_init();
+
+    // Record the boot in wtmp (and start a fresh utmp) now that /run exists.
+    utmp::boot();
 
     // ---- Stage 1b: the IPC control channel (now that /run exists) ----
     let channel = match Channel::create_pid1() {

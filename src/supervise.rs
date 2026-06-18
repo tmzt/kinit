@@ -176,7 +176,9 @@ fn supervise(daemon: &Daemon) {
             (RestartPolicy::OnFailure, Exit::Code(0)) => false,
             (RestartPolicy::OnFailure, _) => true,
             (RestartPolicy::Always, _) => true,
-        };
+        }
+        // Never resurrect a daemon once teardown has begun.
+        && !crate::shutdown::stopping();
 
         if let Some(s) = sink.as_mut() {
             s.line(&format!("[supervisor] exited {exit:?} restart={restart}"));
