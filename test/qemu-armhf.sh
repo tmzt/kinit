@@ -194,6 +194,7 @@ check() {
 check "kinit reached early init"        'kinit early init'
 check "mounted /proc"                   'mounted proc on /proc|already mounted on /proc'
 check "cgroup supervisor root created"  'supervisor cgroup'
+check "early root check ran"            'root is .* skipping fsck|fsck /dev|remounted / read-write'
 check "hostname applied"                "hostname set to 'kinit-armhf'"
 check "sequential queue ran"            '00-core/10-banner.sh'
 check "parallel groups ran"             "group '(network|storage)'"
