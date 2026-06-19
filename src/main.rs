@@ -14,6 +14,7 @@ mod exec;
 mod ipc;
 mod log;
 mod mount;
+mod netlink;
 mod passwd;
 mod proc;
 mod shutdown;
@@ -110,6 +111,9 @@ fn run_init() -> i32 {
 
     // ---- Stage 2: the flattened execution engine ----
     exec::run_sequential_queue();
+    // Start the netdev hotplug monitor before the parallel queue so that link
+    // state changes it makes (e.g. bringing interfaces up) are observed.
+    netlink::spawn_monitor();
     let _parallel = exec::spawn_parallel_queue();
 
     // ---- Stage 3: daemons + the TTY allocator (concurrent) ----
@@ -177,6 +181,7 @@ fn stop_daemon(name: &str) {
 /// Boot the rest of the system when the IPC channel could not be created.
 fn boot_services_without_ipc() {
     exec::run_sequential_queue();
+    netlink::spawn_monitor();
     let _ = exec::spawn_parallel_queue();
     supervise::start_all();
     tty::spawn_allocator();

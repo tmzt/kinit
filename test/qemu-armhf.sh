@@ -94,6 +94,15 @@ cat > "$RFS/etc/profile" <<'EOF'
 echo "KINIT-LOGIN: argv0=$0 user=$(id -un 2>/dev/null) passwd-shell=$(grep '^root:' /etc/passwd | cut -d: -f7)"
 EOF
 
+# netdev hotplug hook for the loopback interface: logs every EVENT to the
+# console. Interfaces without a hook file are ignored by kinit.
+mkdir -p "$RFS/etc/kinit/_netdev"
+cat > "$RFS/etc/kinit/_netdev/lo.sh" <<'EOF'
+#!/bin/sh
+echo "KINIT-NETDEV: event=$EVENT ifname=$IFNAME ifidx=$IFIDX" > /dev/console 2>&1
+EOF
+chmod +x "$RFS/etc/kinit/_netdev/lo.sh"
+
 # --- sample sequential queue (numeric dirs) --------------------------------
 mkdir -p "$RFS/etc/kinit.d/00-core" "$RFS/etc/kinit.d/10-system"
 cat > "$RFS/etc/kinit.d/00-core/10-banner.sh" <<'EOF'
@@ -140,6 +149,11 @@ cat > "$RFS/etc/kinit/daemons/zz-selftest" <<'EOF'
 # login accounting + job-control state, then drive a clean shutdown through the
 # reboot applet -> IPC -> teardown.
 sleep 5
+# Toggle the loopback link to generate a deterministic netdev 'update' event
+# for the monitor (which has long since bound by now).
+ip link set dev lo down 2>/dev/null; ip link set dev lo up 2>/dev/null
+ifconfig lo down 2>/dev/null; ifconfig lo up 2>/dev/null
+sleep 1
 {
   echo "KINIT-SELFTEST: daemon up, pid=$$"
   echo "KINIT-SELFTEST: utmp/wtmp:"
@@ -204,6 +218,8 @@ check "self-test fired"                 'KINIT-SELFTEST'
 check "login shell from passwd"         'tty ttyAMA0: login shell /bin/.* as -'
 check "login profile sourced (-argv0)"  'KINIT-LOGIN: argv0=-'
 check "per-tty welcome banner"          'Linux .* - kinit-armhf on ttyAMA0'
+check "netdev hook: coldplug add lo"    'KINIT-NETDEV: event=add ifname=lo'
+check "netdev hook: update lo"          'KINIT-NETDEV: event=update ifname=lo'
 check "utmp login accounting"           'KINIT-SELFTEST-UTMP:.*(ttyAMA0|root)'
 check "wtmp boot+login records"         'KINIT-SELFTEST-WTMP:.*(reboot|root)'
 check "ctl status: header"              'PID 1 = '
