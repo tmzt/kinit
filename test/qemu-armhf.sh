@@ -130,6 +130,10 @@ cat > "$RFS/etc/kinit/daemons/heartbeat" <<'EOF'
 # A trivial foreground daemon to exercise supervision + cgroup placement.
 while true; do echo "[heartbeat] $(date 2>/dev/null || echo tick)"; sleep 2; done
 EOF
+
+# The self-test reboots the box after a few seconds, so install it ONLY for the
+# automated run. In --interactive we want a persistent login shell to use.
+if [ "$INTERACTIVE" != "--interactive" ]; then
 cat > "$RFS/etc/kinit/daemons/zz-selftest" <<'EOF'
 #!/bin/sh
 # Give the boot a few seconds to settle so the getty line logs in, dump the
@@ -150,6 +154,7 @@ sleep 5
 } > /dev/console 2>&1
 exec /sbin/reboot
 EOF
+fi
 chmod +x "$RFS"/etc/kinit.d/*/*.sh "$RFS"/etc/kinit/daemons/*
 
 # --- 4. pack the initramfs -------------------------------------------------
