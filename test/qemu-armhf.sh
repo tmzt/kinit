@@ -100,16 +100,16 @@ cat > "$RFS/etc/profile" <<'EOF'
 echo "KINIT-LOGIN: argv0=$0 user=$(id -un 2>/dev/null) passwd-shell=$(grep '^root:' /etc/passwd | cut -d: -f7)"
 EOF
 
-# netdev hotplug hook for the loopback interface: logs every EVENT to the
-# console. Interfaces without a hook file are ignored by kinit.
+# netdev hook for the loopback interface only: logs every EVENT to the console.
+# Interfaces without a hook file are ignored by kinit. (eth0 deliberately gets
+# NO hook at boot — the self-test installs one later to test reload's
+# newly-hooked 'add' path.)
 mkdir -p "$RFS/etc/kinit/_netdev"
-for i in lo eth0; do
-  cat > "$RFS/etc/kinit/_netdev/$i.sh" <<'EOF'
+cat > "$RFS/etc/kinit/_netdev/lo.sh" <<'EOF'
 #!/bin/sh
 echo "KINIT-NETDEV: event=$EVENT ifname=$IFNAME ifidx=$IFIDX" > /dev/console 2>&1
 EOF
-  chmod +x "$RFS/etc/kinit/_netdev/$i.sh"
-done
+chmod +x "$RFS/etc/kinit/_netdev/lo.sh"
 
 # In netdev mode, stage the virtio-net module stack (extracted once from the
 # Alpine modloop) so the self-test can hotplug-add then unbind a real NIC.
@@ -180,9 +180,10 @@ cat > "$RFS/etc/kinit/daemons/zz-selftest" <<'EOF'
 # login accounting + job-control state, then drive a clean shutdown through the
 # reboot applet -> IPC -> teardown.
 sleep 5
-# Netdev mode: hotplug-add a real NIC by loading the virtio-net driver stack,
-# then UNBIND it to trigger a remove. Skipped automatically when no modules are
-# staged (the default fast run).
+# Netdev mode: load the virtio-net stack so eth0 appears. eth0 has NO hook at
+# this point, so its hotplug 'add' is ignored. We then install eth0's hook so
+# the upcoming SIGHUP reload applies it (newly-hooked 'add'). The unbind happens
+# after the reload. Skipped when no modules are staged (the default fast run).
 if [ -e /lib/modules/virtio_net.ko ]; then
 {
   echo "KINIT-UNBIND: loading virtio-net stack"
@@ -191,6 +192,27 @@ if [ -e /lib/modules/virtio_net.ko ]; then
   done
   sleep 2
   echo "KINIT-UNBIND: ifaces: $(ls /sys/class/net | tr '\n' ' ')"
+  echo "KINIT-UNBIND: installing eth0 hook (absent at boot)"
+  cat > /etc/kinit/_netdev/eth0.sh <<'HOOK'
+#!/bin/sh
+echo "KINIT-NETDEV: event=$EVENT ifname=$IFNAME ifidx=$IFIDX" > /dev/console 2>&1
+HOOK
+  chmod +x /etc/kinit/_netdev/eth0.sh
+} > /dev/console 2>&1
+fi
+# Toggle the loopback link to generate a deterministic netdev 'update' event
+# for the monitor (which has long since bound by now).
+ip link set dev lo down 2>/dev/null; ip link set dev lo up 2>/dev/null
+ifconfig lo down 2>/dev/null; ifconfig lo up 2>/dev/null
+sleep 1
+# SIGHUP reload: applies eth0's newly-installed hook ('add' eth0) but does NOT
+# re-fire lo (already hooked at boot).
+echo "KINIT-RELOAD: kill -HUP 1" > /dev/console 2>&1
+kill -HUP 1 2>/dev/null || kill -s HUP 1 2>/dev/null
+sleep 2
+# Now UNBIND the NIC driver -> eth0 removed -> 'remove' hook (now installed).
+if [ -e /lib/modules/virtio_net.ko ]; then
+{
   for d in /sys/bus/virtio/drivers/virtio_net/virtio*; do
     [ -e "$d" ] || continue
     echo "KINIT-UNBIND: unbind $(basename "$d")"
@@ -200,15 +222,6 @@ if [ -e /lib/modules/virtio_net.ko ]; then
   echo "KINIT-UNBIND: ifaces after: $(ls /sys/class/net | tr '\n' ' ')"
 } > /dev/console 2>&1
 fi
-# Toggle the loopback link to generate a deterministic netdev 'update' event
-# for the monitor (which has long since bound by now).
-ip link set dev lo down 2>/dev/null; ip link set dev lo up 2>/dev/null
-ifconfig lo down 2>/dev/null; ifconfig lo up 2>/dev/null
-sleep 1
-# SIGHUP reload: re-read consoles + re-apply _netdev hooks (re-announces lo).
-echo "KINIT-RELOAD: kill -HUP 1" > /dev/console 2>&1
-kill -HUP 1 2>/dev/null || kill -s HUP 1 2>/dev/null
-sleep 2
 {
   echo "KINIT-SELFTEST: daemon up, pid=$$"
   echo "KINIT-SELFTEST: utmp/wtmp:"
@@ -287,15 +300,19 @@ check "netdev hook: coldplug add lo"    'KINIT-NETDEV: event=add ifname=lo'
 check "netdev hook: update lo"          'KINIT-NETDEV: event=update ifname=lo'
 check "SIGHUP reload ran"               'reload \(SIGHUP\)'
 check "reload: console re-read"         'tty: console reload'
-check "reload: _netdev re-applied"      'netdev: reloaded'
-# A reload re-announces present links, so lo's add hook fires a second time.
-if [ "$(grep -ac 'event=add ifname=lo' "$LOG")" -ge 2 ]; then
-    echo "  PASS  reload re-announced lo (add x>=2)"; pass=$((pass+1))
+check "reload: _netdev applied"         'netdev: reload applied'
+# A reload must NOT re-fire add for an already-hooked link: lo had a hook at
+# boot, so it gets exactly one add and the reload leaves it alone.
+if [ "$(grep -ac 'event=add ifname=lo' "$LOG")" -eq 1 ]; then
+    echo "  PASS  reload left already-hooked lo alone (add ==1)"; pass=$((pass+1))
 else
-    echo "  FAIL  reload re-announced lo"; fail=$((fail+1))
+    echo "  FAIL  reload re-fired already-hooked lo (add !=1)"; fail=$((fail+1))
 fi
 if [ "$NETDEV" = "1" ]; then
-check "netdev hook: hotplug add eth0"   'KINIT-NETDEV: event=add ifname=eth0'
+# eth0 had no hook when it appeared (add ignored); the reload applies the
+# newly-installed hook as 'add', then the unbind triggers 'remove'.
+check "reload: newly-hooked add eth0"   'KINIT-NETDEV: event=add ifname=eth0'
+check "reload applied a newly-hooked"   'netdev: reload applied [1-9]'
 check "netdev hook: unbind remove eth0" 'KINIT-NETDEV: event=remove ifname=eth0'
 fi
 check "utmp login accounting"           'KINIT-SELFTEST-UTMP:.*(ttyAMA0|root)'

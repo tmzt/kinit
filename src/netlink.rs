@@ -29,7 +29,6 @@ use std::ffi::CString;
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::log::{self, KLevel, LogSink, Status};
@@ -38,15 +37,20 @@ use crate::sys;
 
 pub const NETDEV_DIR: &str = "/etc/kinit/_netdev";
 
-/// The monitor's netlink socket fd, published so [`reload`] can issue a dump
-/// from another thread (the listener loop). `-1` until the monitor binds.
-static SOCK: AtomicI32 = AtomicI32::new(-1);
-
-/// Interface indices already announced as "added", shared so the monitor
-/// classifies events and [`reload`] can reset it.
+/// Interface indices currently registered, used to classify live events as
+/// add (first sighting) vs update (later sighting). Cleared on ENOBUFS resync.
 fn seen() -> &'static Mutex<HashSet<i32>> {
     static S: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Interface indices whose `add` hook has actually run (a hook existed and
+/// fired). This — not [`seen`] — is what a reload consults: it applies `add`
+/// to a present link that now has a hook but is NOT here yet (a *newly-hooked*
+/// link), and leaves already-hooked links alone. Cleared per-index on remove.
+fn add_hooked() -> &'static Mutex<HashSet<i32>> {
+    static H: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 /// `struct rtattr` — not provided by the `libc` crate, so we declare it.
@@ -82,9 +86,6 @@ fn monitor_loop() {
             return;
         }
     };
-    // Publish the fd so reload() can re-dump from the listener thread.
-    SOCK.store(fd, Ordering::SeqCst);
-
     // Coldplug: enumerate existing interfaces as add events.
     if let Err(e) = request_dump(fd) {
         log::console(Status::Warn, &format!("netdev link dump failed: {e}"));
@@ -120,21 +121,38 @@ fn monitor_loop() {
     }
 }
 
-/// Re-apply the `_netdev` hooks to the current set of links (a SIGHUP reload).
-/// The seen-set is cleared and a fresh dump requested, so every present
-/// interface is re-announced as an `add` against the (possibly updated) hook
-/// directory. This only ever emits NEWLINK-derived events — it never
-/// synthesizes a remove, so no interface is brought down.
+/// Re-apply the `_netdev` hooks (a SIGHUP reload). Fires `add` only for present
+/// links that now have a hook but whose `add` hook has not run yet — i.e.
+/// *newly-hooked* links — even if the interface itself appeared long ago.
+/// Already-hooked links are left untouched, and nothing is ever brought down
+/// (no remove is synthesized).
 pub fn reload() {
-    let fd = SOCK.load(Ordering::SeqCst);
-    if fd < 0 {
-        return;
+    let entries = match std::fs::read_dir("/sys/class/net") {
+        Ok(e) => e,
+        Err(e) => {
+            log::console(Status::Warn, &format!("netdev reload: cannot list interfaces: {e}"));
+            return;
+        }
+    };
+
+    let mut applied = 0;
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        let ifidx = match read_ifindex(&name) {
+            Some(i) => i,
+            None => continue,
+        };
+        if add_hooked().lock().unwrap_or_else(|e| e.into_inner()).contains(&ifidx) {
+            continue; // add hook already ran for this link
+        }
+        // A hook present now (but not run yet) makes this a newly-hooked link.
+        if run_hook("add", &name, ifidx) {
+            add_hooked().lock().unwrap_or_else(|e| e.into_inner()).insert(ifidx);
+            seen().lock().unwrap_or_else(|e| e.into_inner()).insert(ifidx);
+            applied += 1;
+        }
     }
-    seen().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    match request_dump(fd) {
-        Ok(()) => log::console(Status::Info, "netdev: reloaded (_netdev re-applied to current links)"),
-        Err(e) => log::console(Status::Warn, &format!("netdev reload failed: {e}")),
-    }
+    log::console(Status::Info, &format!("netdev: reload applied {applied} newly-hooked link(s)"));
 }
 
 /// Open and bind an `NETLINK_ROUTE` socket subscribed to the link group.
@@ -247,19 +265,28 @@ unsafe fn handle_link(msg: &[u8], mtype: u16) {
         _ => format!("if{ifidx}"),
     };
 
-    let action = {
-        let mut s = seen().lock().unwrap_or_else(|e| e.into_inner());
-        if mtype == libc::RTM_DELLINK {
-            s.remove(&ifidx);
-            "remove"
-        } else if s.insert(ifidx) {
-            "add"
-        } else {
-            "update"
-        }
-    };
+    if mtype == libc::RTM_DELLINK {
+        seen().lock().unwrap_or_else(|e| e.into_inner()).remove(&ifidx);
+        add_hooked().lock().unwrap_or_else(|e| e.into_inner()).remove(&ifidx);
+        run_hook("remove", &ifname, ifidx);
+        return;
+    }
 
-    run_hook(action, &ifname, ifidx);
+    // RTM_NEWLINK: first sighting (in the classification set) is conceptually
+    // an add, a later sighting an update.
+    let first_sighting = seen().lock().unwrap_or_else(|e| e.into_inner()).insert(ifidx);
+    if first_sighting {
+        // After an ENOBUFS resync `seen` is empty but the add hook may already
+        // have run — don't fire add twice for the same registration.
+        if add_hooked().lock().unwrap_or_else(|e| e.into_inner()).contains(&ifidx) {
+            return;
+        }
+        if run_hook("add", &ifname, ifidx) {
+            add_hooked().lock().unwrap_or_else(|e| e.into_inner()).insert(ifidx);
+        }
+    } else {
+        run_hook("update", &ifname, ifidx);
+    }
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -269,12 +296,13 @@ fn is_executable(path: &Path) -> bool {
 }
 
 /// Run `/etc/kinit/_netdev/<ifname>[.sh]` if it exists, with EVENT/IFNAME/IFIDX
-/// in the environment. If no hook exists for this interface, ignore the event.
-fn run_hook(action: &str, ifname: &str, ifidx: i32) {
+/// in the environment. Returns true if a hook was found and spawned; false if
+/// no hook exists (event ignored) or the spawn failed.
+fn run_hook(action: &str, ifname: &str, ifidx: i32) -> bool {
     // Kernel interface names never contain '/'; reject anything odd defensively
     // so a hostile name can't escape the hook directory.
     if ifname.is_empty() || ifname.contains('/') || ifname.contains("..") {
-        return;
+        return false;
     }
 
     let dir = Path::new(NETDEV_DIR);
@@ -285,12 +313,12 @@ fn run_hook(action: &str, ifname: &str, ifidx: i32) {
     } else if is_executable(&with_sh) {
         with_sh
     } else {
-        return; // no hook for this device: ignore the event
+        return false; // no hook for this device: ignore the event
     };
 
     let argv = match CString::new(hook.as_os_str().as_encoded_bytes()) {
         Ok(c) => vec![c],
-        Err(_) => return,
+        Err(_) => return false,
     };
     let ifidx_s = ifidx.to_string();
     let (_env, envp) = proc::build_env(&[
@@ -316,10 +344,25 @@ fn run_hook(action: &str, ifname: &str, ifidx: i32) {
     // Fire-and-forget: the central reaper collects the exit. Blocking here would
     // stall the monitor and risk an ENOBUFS overflow on a burst of events.
     match proc::spawn(&argv, &envp, ops) {
-        Ok(_child) => log::console(
-            Status::Info,
-            &format!("netdev {action}: {ifname} (idx {ifidx}) -> {}", hook.display()),
-        ),
-        Err(e) => log::console(Status::Warn, &format!("netdev hook spawn failed: {e}")),
+        Ok(_child) => {
+            log::console(
+                Status::Info,
+                &format!("netdev {action}: {ifname} (idx {ifidx}) -> {}", hook.display()),
+            );
+            true
+        }
+        Err(e) => {
+            log::console(Status::Warn, &format!("netdev hook spawn failed: {e}"));
+            false
+        }
     }
+}
+
+/// Read an interface's index from sysfs.
+fn read_ifindex(name: &str) -> Option<i32> {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
