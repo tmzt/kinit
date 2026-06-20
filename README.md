@@ -1,28 +1,33 @@
 # kinit
 
-An ultra-fast, single-binary, multi-call **init system** (PID 1) for small
-embedded hardware. Pure Rust, no async runtime — only `std::thread`,
-`std::sync`, and direct syscalls via `libc`. Statically linked against `musl`,
-size-optimized, and stripped.
+A small init system (PID 1) for Linux. One static binary, written in Rust and
+built against musl. Made for embedded boards and minimal systems.
 
+It mounts the early filesystems, runs your init scripts, supervises daemons,
+gives you a login shell on the console, watches for network devices, and handles
+reboot and shutdown.
+
+## Build
+
+Native:
+
+```sh
+cargo build --release
 ```
-$ size -A target/x86_64-unknown-linux-musl/release/kinit | head
-$ file target/x86_64-unknown-linux-musl/release/kinit
-ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped   (~0.5 MiB)
+
+Cross-compile (uses zig, see `cross-build.sh`):
+
+```sh
+cargo zigbuild --release --target armv7-unknown-linux-musleabihf
 ```
 
-## Multi-call dispatch (`argv[0]`)
+Targets used in testing: `x86_64-unknown-linux-musl`,
+`aarch64-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`.
 
-One image, BusyBox-style applets selected by the basename of `argv[0]`:
+## Install
 
-| invoked as                    | role                                              |
-| ----------------------------- | ------------------------------------------------- |
-| `kinit` / `init`              | PID 1 — the init process                          |
-| `kinit-run [start\|stop\|restart] <d>` | start/restart/stop a managed daemon (via PID 1) |
-| `kinit-ctl <cmd>`             | IPC control client (`reboot`/`poweroff`/`halt`/`status`/daemon ops) |
-| `reboot` / `halt` / `poweroff`| signal PID 1 to tear down (symlinks to the image) |
-
-Wire it up on the rootfs with symlinks:
+The binary is multi-call: it picks its job from `argv[0]`, so install it once and
+make symlinks.
 
 ```sh
 ln -s kinit /sbin/init
@@ -33,129 +38,141 @@ ln -s kinit /sbin/halt
 ln -s kinit /sbin/poweroff
 ```
 
-## Boot pipeline (PID 1)
+| name | what it does |
+|------|--------------|
+| `kinit` / `init` | run as PID 1 |
+| `kinit-ctl` | talk to PID 1: `status`, `reboot`, `poweroff`, `halt`, `start`/`stop`/`restart <daemon>` |
+| `kinit-run` | start/stop/restart a daemon, e.g. `kinit-run restart sshd` |
+| `reboot` / `halt` / `poweroff` | tell PID 1 to shut down |
 
-1. **Early synchronous init** (`mount.rs`) — mount `devtmpfs`, `proc`, `sysfs`,
-   `debugfs`, `cgroup2`, `configfs`; create the `/sys/fs/cgroup/kinit`
-   supervisor root; mount `tmpfs` on `/run` and create `/run/kinit`; reseed the
-   RNG from `/var/run/random`; apply `/etc/hostname` via `sethostname(2)`.
-2. **Central reaper** (`proc.rs`) — SIGCHLD is blocked process-wide and drained
-   through a `signalfd`; a single reaper thread `waitpid(-1)`s and routes each
-   exit to whichever subsystem registered interest. A `pending` map closes the
-   fork/exit registration race. This is the one place that calls `waitpid(-1)`.
-3. **Flattened execution engine** (`exec.rs`) — `/etc/kinit.d/`:
-   * `[0-9]*` dirs → **sequential queue**: every executable inside is flattened
-     into one vector keyed by `dir/script`, sorted lexicographically, run one at
-     a time. Output appends to `/var/log/kinit/messages`. Non-zero exits do not
-     stop the queue (boot is forced forward).
-   * `[A-Za-z]*` dirs → **parallel queue**: one OS thread per folder; scripts
-     run lexicographically within a thread, folders run concurrently. Each
-     thread isolates output to `/var/log/kinit/<group>.log`.
-4. **Daemon supervision** (`supervise.rs`) — executables in
-   `/etc/kinit/daemons/` run in the **foreground** under a per-daemon supervisor
-   thread, placed in `/sys/fs/cgroup/kinit/daemons/<name>`, PID recorded at
-   `/run/kinit/<name>.pid`, restarted per policy with a 60s/5-restart flood
-   guard.
-5. **TTY allocator** (`tty.rs`) — concurrent with the parallel queue. Resolves
-   each configured console (following symlinks). Serial/USB (`ttyS*`, `ttyUSB*`,
-   `ttyACM*`, `console`) keep their inherited baud and get only `CREAD|CLOCAL`;
-   virtual terminals (`tty[0-9]+`) reset to POSIX-sane termios and claim the
-   controlling tty via `TIOCSCTTY` in the child. Both respawn forever.
-6. **IPC listener** (`ipc.rs`) — a `#[repr(C)]` control block mapped
-   `MAP_SHARED` from `/run/kinit/control` (a tmpfs file — reachable by the
-   separately-invoked client processes, unlike a process-local `memfd`).
-   Atomic lock + seq/ack handshake.
+## Boot order
 
-## Shutdown (`shutdown.rs`)
+1. Mount `/dev`, `/proc`, `/sys`, cgroup2, and `/run`.
+2. fsck and remount `/` read-write (only if it is a real disk mounted read-only).
+3. Set the hostname and start the console login.
+4. Run the sequential scripts, then the parallel groups.
+5. Start the daemons and the network-device monitor.
+6. Wait for a shutdown request.
 
-On a power command (IPC or Ctrl-Alt-Del → SIGINT):
+## Config files
 
-1. halt the TTY allocator / stop spawning,
-2. write `1` to `/sys/fs/cgroup/kinit/cgroup.kill` (atomic subtree kill;
-   SIGTERM→SIGKILL fallback for kernels < 5.14),
-3. read fresh entropy from `/dev/urandom` → save to `/var/run/random`,
-4. `sync()`,
-5. unmount `/proc/mounts` in reverse order, remount `/` read-only
-   (`MS_REMOUNT|MS_RDONLY`),
-6. `reboot(2)` with `RB_AUTOBOOT` / `RB_POWER_OFF` / `RB_HALT_SYSTEM`.
+### /etc/hostname
 
-## On-disk contract
+One line. Applied with `sethostname`.
 
 ```
-/etc/hostname                  trimmed, applied via sethostname(2)
-/etc/kinit.d/00-*/*            sequential units  (numeric dirs)
-/etc/kinit.d/network/*  ...    parallel groups   (alphabetic dirs)
-/etc/kinit/daemons/<name>      supervised foreground services (executable)
-/etc/kinit/consoles            optional: one console device per line
-/var/run/random                persisted RNG seed
-/var/log/kinit/messages        sequential-queue log
-/var/log/kinit/<group>.log     per parallel group / per daemon
-/run/kinit/control             IPC shared-memory control block
-/run/kinit/<name>.pid          daemon PID files
+myboard
 ```
 
-## Build (cross-compile with zig)
+### /etc/kinit.d/
 
-Cross-compilation uses **zig as the C cross-compiler/linker** via
-[`cargo-zigbuild`]. zig bundles musl for every architecture, so there is no need
-for a per-target GCC toolchain (plain `cargo build --target aarch64-…-musl`
-fails on an x86 host because the system `ld` can't link foreign objects — zig
-fixes exactly that).
+Your init scripts, grouped into directories.
 
-One-time setup:
+- Directories starting with a **digit** run **one at a time**, in name order. A
+  script that fails does not stop boot.
+- Directories starting with a **letter** run **in parallel** with each other.
+  Scripts inside one directory still run in order.
+
+Scripts are any executable file.
+
+```
+/etc/kinit.d/
+  00-core/10-mount.sh      # sequential, runs early
+  10-system/20-sysctl.sh   # sequential, runs after 00-core
+  network/10-up.sh         # parallel group "network"
+  storage/10-mount.sh      # parallel group "storage", runs alongside network
+```
 
 ```sh
-pip install --user ziglang          # provides zig; or install zig directly
-cargo install cargo-zigbuild
-rustup target add \
-  x86_64-unknown-linux-musl \
-  aarch64-unknown-linux-musl \
-  armv7-unknown-linux-musleabihf    # ARMv7 hard-float (VFP) / armhf
-
-# If zig came from the ziglang wheel, put it on PATH:
-printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > ~/.cargo/bin/zig
-chmod +x ~/.cargo/bin/zig
+# /etc/kinit.d/00-core/10-mount.sh
+#!/bin/sh
+mount -a
 ```
 
-Build everything:
+### /etc/kinit/daemons/
+
+One executable per daemon. It runs in the foreground and is restarted if it
+exits.
 
 ```sh
-./cross-build.sh                                   # all targets below
-# or individually:
-cargo zigbuild --release --target aarch64-unknown-linux-musl
-cargo zigbuild --release --target armv7-unknown-linux-musleabihf
+# /etc/kinit/daemons/syslog
+#!/bin/sh
+exec /sbin/syslogd -n
 ```
 
-| target triple                       | board class                    | artifact |
-| ----------------------------------- | ------------------------------ | -------- |
-| `x86_64-unknown-linux-musl`         | x86-64 / amd64                 | ~438 KiB static |
-| `aarch64-unknown-linux-musl`        | ARM64 (RPi 3/4/5, most SBCs)   | ~405 KiB static |
-| `armv7-unknown-linux-musleabihf`    | ARMv7 hard-float VFP / armhf   | ~412 KiB static |
+Add an empty `<name>.once` file next to it to restart only on failure (a clean
+exit is left stopped):
 
-All artifacts are statically linked and stripped (`file` reports
-`statically linked, stripped`; armv7 reports `hard-float ABI`, `VFPv3-D16`).
+```
+/etc/kinit/daemons/syslog
+/etc/kinit/daemons/syslog.once
+```
 
-`Cargo.toml` pins a size-first release profile (`opt-level="z"`, fat LTO,
-`panic="abort"`, `strip`, one codegen unit). For an even smaller image, build
-`std` with `-Zbuild-std=std,panic_abort -Zbuild-std-features=panic_immediate_abort`
-on nightly (combine with `cargo zigbuild`).
+PID files are written to `/run/kinit/<name>.pid`. You can also start or restart
+one by hand with `kinit-run restart syslog`.
 
-[`cargo-zigbuild`]: https://github.com/rust-cross/cargo-zigbuild
+### /etc/kinit/consoles
+
+Console devices to put a login shell on, one per line. `#` comments are skipped.
+Defaults to `console`.
+
+```
+ttyS0
+tty1
+```
+
+Serial lines (`ttyS*`, `ttyUSB*`, `ttyACM*`, `ttyAMA*`, `ttyGS*`, and similar)
+keep their existing baud rate. The login shell is taken from root's entry in
+`/etc/passwd`.
+
+### /etc/kinit/_netdev/
+
+Hooks that run when a network interface changes. The file name is the interface
+name, with or without `.sh`. If there is no file for an interface, the event is
+ignored.
+
+The hook runs with three environment variables:
+
+- `EVENT` — `add`, `update`, or `remove`
+- `IFNAME` — interface name, e.g. `eth0`
+- `IFIDX` — interface index
+
+```sh
+# /etc/kinit/_netdev/eth0.sh
+#!/bin/sh
+case "$EVENT" in
+  add)    udhcpc -i "$IFNAME" -b ;;
+  remove) echo "$IFNAME unplugged" ;;
+esac
+```
+
+## Reload
+
+Send `SIGHUP` to PID 1 to re-read `/etc/kinit/consoles` and the
+`/etc/kinit/_netdev/` hooks:
+
+```sh
+kill -HUP 1
+```
+
+Reload only adds: a newly listed console gets a login shell, and a new `_netdev`
+hook runs for interfaces that did not have one yet. Existing consoles and
+interfaces are left alone.
+
+Ctrl-Alt-Del (`SIGINT` to PID 1) reboots.
+
+## Logs
+
+- `/var/log/kinit/messages` — sequential scripts
+- `/var/log/kinit/<group>.log` — parallel groups, daemons, and netdev hooks
+- console — colored `[  OK  ]` / `[ FAIL ]` status
+- `/dev/kmsg` — errors
 
 ## Testing
 
-The non-destructive routes run anywhere:
+`test/qemu-armhf.sh` boots kinit as PID 1 under QEMU (armv7) and checks it.
+`test/qemu-armhf.sh --interactive` drops you on a shell.
 
-```sh
-kinit-ctl status        # talks to a running PID 1, else reports it's unreachable
-kinit                   # refuses unless pid==1 (or KINIT_FORCE=1)
-```
+## License
 
-The destructive paths (mounts, `cgroup.kill`, `reboot`) only make sense as real
-PID 1. Test in a throwaway VM / initramfs:
-
-```sh
-# minimal initramfs with kinit as /init, then:
-qemu-system-x86_64 -kernel bzImage -initrd initramfs.cpio.gz \
-  -append "console=ttyS0 rdinit=/init" -nographic
-```
+MIT. See [LICENSE](LICENSE).

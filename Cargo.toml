@@ -2,8 +2,8 @@
 name = "kinit"
 version = "0.1.0"
 edition = "2021"
-description = "An ultra-fast, single-binary, multi-call init system for small embedded hardware (musl)."
-license = "MIT OR Apache-2.0"
+description = "A small multi-call init system (PID 1) for Linux, built against musl."
+license = "MIT"
 
 [[bin]]
 name = "kinit"
