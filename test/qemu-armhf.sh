@@ -25,6 +25,12 @@ WORK=$ROOT/target/qemu-armhf
 CACHE=$WORK/cache
 KINIT=$ROOT/target/$TRIPLE/release/kinit
 INTERACTIVE=${1:-}
+# KINIT_NETDEV=1 adds a virtio NIC and exercises the netdev hotplug path: the
+# self-test loads the virtio-net driver stack (hotplug 'add') then unbinds it
+# ('remove'). Requires unsquashfs (to pull the modules from Alpine's modloop).
+NETDEV=${KINIT_NETDEV:-}
+KVER=6.18.35-0-lts
+NET_MODS="virtio_ring virtio failover net_failover virtio_net virtio_mmio"
 
 mkdir -p "$CACHE" "$WORK"
 
@@ -97,11 +103,36 @@ EOF
 # netdev hotplug hook for the loopback interface: logs every EVENT to the
 # console. Interfaces without a hook file are ignored by kinit.
 mkdir -p "$RFS/etc/kinit/_netdev"
-cat > "$RFS/etc/kinit/_netdev/lo.sh" <<'EOF'
+for i in lo eth0; do
+  cat > "$RFS/etc/kinit/_netdev/$i.sh" <<'EOF'
 #!/bin/sh
 echo "KINIT-NETDEV: event=$EVENT ifname=$IFNAME ifidx=$IFIDX" > /dev/console 2>&1
 EOF
-chmod +x "$RFS/etc/kinit/_netdev/lo.sh"
+  chmod +x "$RFS/etc/kinit/_netdev/$i.sh"
+done
+
+# In netdev mode, stage the virtio-net module stack (extracted once from the
+# Alpine modloop) so the self-test can hotplug-add then unbind a real NIC.
+if [ "$NETDEV" = "1" ]; then
+    MODS=$CACHE/modules
+    if [ ! -f "$MODS/virtio_net.ko" ]; then
+        echo ">>> extracting virtio-net modules from modloop"
+        [ -f "$CACHE/modloop-lts" ] || curl -fsSL "$MIRROR/netboot/modloop-lts" -o "$CACHE/modloop-lts"
+        rm -rf "$CACHE/_ml"; mkdir -p "$MODS"
+        paths=""
+        for k in $NET_MODS; do
+            # `unsquashfs -l` prefixes paths with "squashfs-root/"; strip it so
+            # the extraction filter matches the in-image path.
+            paths="$paths $(unsquashfs -l "$CACHE/modloop-lts" 2>/dev/null | grep -E "/$k\.ko$" | head -1 | sed 's|^squashfs-root/||')"
+        done
+        # shellcheck disable=SC2086
+        unsquashfs -n -f -d "$CACHE/_ml" "$CACHE/modloop-lts" $paths >/dev/null 2>&1
+        find "$CACHE/_ml" -name '*.ko' -exec cp {} "$MODS/" \;
+    fi
+    mkdir -p "$RFS/lib/modules"
+    cp "$MODS"/*.ko "$RFS/lib/modules/"
+    echo ">>> staged $(ls "$RFS/lib/modules" | wc -l) net modules"
+fi
 
 # --- sample sequential queue (numeric dirs) --------------------------------
 mkdir -p "$RFS/etc/kinit.d/00-core" "$RFS/etc/kinit.d/10-system"
@@ -149,6 +180,26 @@ cat > "$RFS/etc/kinit/daemons/zz-selftest" <<'EOF'
 # login accounting + job-control state, then drive a clean shutdown through the
 # reboot applet -> IPC -> teardown.
 sleep 5
+# Netdev mode: hotplug-add a real NIC by loading the virtio-net driver stack,
+# then UNBIND it to trigger a remove. Skipped automatically when no modules are
+# staged (the default fast run).
+if [ -e /lib/modules/virtio_net.ko ]; then
+{
+  echo "KINIT-UNBIND: loading virtio-net stack"
+  for k in virtio_ring virtio failover net_failover virtio_net virtio_mmio; do
+    insmod /lib/modules/$k.ko 2>&1 && echo "  insmod $k ok" || echo "  insmod $k FAILED"
+  done
+  sleep 2
+  echo "KINIT-UNBIND: ifaces: $(ls /sys/class/net | tr '\n' ' ')"
+  for d in /sys/bus/virtio/drivers/virtio_net/virtio*; do
+    [ -e "$d" ] || continue
+    echo "KINIT-UNBIND: unbind $(basename "$d")"
+    echo "$(basename "$d")" > /sys/bus/virtio/drivers/virtio_net/unbind 2>&1
+  done
+  sleep 2
+  echo "KINIT-UNBIND: ifaces after: $(ls /sys/class/net | tr '\n' ' ')"
+} > /dev/console 2>&1
+fi
 # Toggle the loopback link to generate a deterministic netdev 'update' event
 # for the monitor (which has long since bound by now).
 ip link set dev lo down 2>/dev/null; ip link set dev lo up 2>/dev/null
@@ -182,20 +233,30 @@ echo ">>> initramfs: $(du -h "$IMG" | cut -f1)"
 # explicitly rather than word-splitting a packed command string.
 APPEND="console=ttyAMA0 rdinit=/init loglevel=6"
 
+# Default: no NIC. In netdev mode, attach a virtio-net device (the self-test
+# binds/unbinds its driver). Unquoted on purpose so the tokens word-split.
+if [ "$NETDEV" = "1" ]; then
+    NET_ARGS="-netdev user,id=net0 -device virtio-net-device,netdev=net0"
+else
+    NET_ARGS="-nic none"
+fi
+
 if [ "$INTERACTIVE" = "--interactive" ]; then
     echo ">>> interactive boot (Ctrl-A then X to quit QEMU)"
+    # shellcheck disable=SC2086
     exec qemu-system-arm \
         -machine virt -cpu cortex-a7 -smp 2 -m 512 \
         -kernel "$KERNEL" -initrd "$IMG" \
-        -append "$APPEND" -nic none -no-reboot -nographic
+        -append "$APPEND" $NET_ARGS -no-reboot -nographic
 fi
 
 LOG=$WORK/boot.log
 echo ">>> booting (automated, 120s cap) -> $LOG"
+# shellcheck disable=SC2086
 timeout 120 qemu-system-arm \
     -machine virt -cpu cortex-a7 -smp 2 -m 512 \
     -kernel "$KERNEL" -initrd "$IMG" \
-    -append "$APPEND" -nic none -no-reboot -nographic 2>&1 | tee "$LOG" || true
+    -append "$APPEND" $NET_ARGS -no-reboot -nographic 2>&1 | tee "$LOG" || true
 
 # --- 6. evaluate -----------------------------------------------------------
 echo
@@ -220,6 +281,10 @@ check "login profile sourced (-argv0)"  'KINIT-LOGIN: argv0=-'
 check "per-tty welcome banner"          'Linux .* - kinit-armhf on ttyAMA0'
 check "netdev hook: coldplug add lo"    'KINIT-NETDEV: event=add ifname=lo'
 check "netdev hook: update lo"          'KINIT-NETDEV: event=update ifname=lo'
+if [ "$NETDEV" = "1" ]; then
+check "netdev hook: hotplug add eth0"   'KINIT-NETDEV: event=add ifname=eth0'
+check "netdev hook: unbind remove eth0" 'KINIT-NETDEV: event=remove ifname=eth0'
+fi
 check "utmp login accounting"           'KINIT-SELFTEST-UTMP:.*(ttyAMA0|root)'
 check "wtmp boot+login records"         'KINIT-SELFTEST-WTMP:.*(reboot|root)'
 check "ctl status: header"              'PID 1 = '
