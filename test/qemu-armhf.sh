@@ -205,6 +205,10 @@ fi
 ip link set dev lo down 2>/dev/null; ip link set dev lo up 2>/dev/null
 ifconfig lo down 2>/dev/null; ifconfig lo up 2>/dev/null
 sleep 1
+# SIGHUP reload: re-read consoles + re-apply _netdev hooks (re-announces lo).
+echo "KINIT-RELOAD: kill -HUP 1" > /dev/console 2>&1
+kill -HUP 1 2>/dev/null || kill -s HUP 1 2>/dev/null
+sleep 2
 {
   echo "KINIT-SELFTEST: daemon up, pid=$$"
   echo "KINIT-SELFTEST: utmp/wtmp:"
@@ -281,6 +285,15 @@ check "login profile sourced (-argv0)"  'KINIT-LOGIN: argv0=-'
 check "per-tty welcome banner"          'Linux .* - kinit-armhf on ttyAMA0'
 check "netdev hook: coldplug add lo"    'KINIT-NETDEV: event=add ifname=lo'
 check "netdev hook: update lo"          'KINIT-NETDEV: event=update ifname=lo'
+check "SIGHUP reload ran"               'reload \(SIGHUP\)'
+check "reload: console re-read"         'tty: console reload'
+check "reload: _netdev re-applied"      'netdev: reloaded'
+# A reload re-announces present links, so lo's add hook fires a second time.
+if [ "$(grep -ac 'event=add ifname=lo' "$LOG")" -ge 2 ]; then
+    echo "  PASS  reload re-announced lo (add x>=2)"; pass=$((pass+1))
+else
+    echo "  FAIL  reload re-announced lo"; fail=$((fail+1))
+fi
 if [ "$NETDEV" = "1" ]; then
 check "netdev hook: hotplug add eth0"   'KINIT-NETDEV: event=add ifname=eth0'
 check "netdev hook: unbind remove eth0" 'KINIT-NETDEV: event=remove ifname=eth0'

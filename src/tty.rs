@@ -15,9 +15,11 @@
 //!     sane defaults, claim it as the controlling terminal with
 //!     `TIOCSCTTY`, and exec the shell.
 
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::log::{self, Status};
 use crate::passwd;
@@ -116,15 +118,43 @@ fn resolve(name: &str) -> (PathBuf, String) {
     }
 }
 
+/// Consoles that already have a running allocator thread, so a reload never
+/// double-spawns a getty for one that is already being serviced.
+fn running_consoles() -> &'static Mutex<HashSet<String>> {
+    static R: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 /// Launch one allocator thread per configured console. Returns immediately;
 /// the threads run for the life of PID 1.
 pub fn spawn_allocator() {
     log::banner("tty allocator");
     for name in console_list() {
-        let _ = std::thread::Builder::new()
-            .name(format!("kinit-tty-{name}"))
-            .spawn(move || allocator_loop(&name));
+        start_console(name);
     }
+}
+
+/// Start an allocator thread for `name` unless one is already running for it.
+/// Returns true if a new thread was spawned.
+fn start_console(name: String) -> bool {
+    {
+        let mut set = running_consoles().lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(name.clone()) {
+            return false;
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name(format!("kinit-tty-{name}"))
+        .spawn(move || allocator_loop(&name));
+    true
+}
+
+/// Re-read the consoles list and start gettys for any newly-configured
+/// consoles. Existing console gettys are left running untouched — a reload
+/// never brings a console down.
+pub fn reload() {
+    let added = console_list().into_iter().filter(|n| start_console(n.clone())).count();
+    log::console(Status::Info, &format!("tty: console reload ({added} new getty/ies)"));
 }
 
 fn allocator_loop(name: &str) {

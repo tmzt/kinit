@@ -33,6 +33,9 @@ use log::{KLevel, Status};
 /// Set from the Ctrl-Alt-Del (SIGINT) handler; drained by the listener loop.
 static PENDING_POWER: AtomicU32 = AtomicU32::new(0);
 
+/// Set from the reload (SIGUSR1) handler; drained by the listener loop.
+static PENDING_RELOAD: AtomicU32 = AtomicU32::new(0);
+
 fn main() {
     // The applet is the basename of argv[0].
     let argv0 = std::env::args_os().next().unwrap_or_default();
@@ -143,6 +146,11 @@ fn listener_loop(channel: &Channel) -> i32 {
             shutdown::teardown(decode_power(pending));
         }
 
+        // 1b. SIGHUP reload.
+        if PENDING_RELOAD.swap(0, Ordering::SeqCst) != 0 {
+            do_reload();
+        }
+
         // 2. IPC commands.
         if let Some((cmd, arg, seq)) = channel.poll(last_seq) {
             last_seq = seq;
@@ -199,6 +207,9 @@ fn idle_without_ipc() -> i32 {
         if pending != 0 {
             shutdown::teardown(decode_power(pending));
         }
+        if PENDING_RELOAD.swap(0, Ordering::SeqCst) != 0 {
+            do_reload();
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -217,16 +228,31 @@ extern "C" fn on_ctrl_alt_del(_sig: libc::c_int) {
     PENDING_POWER.store(1, Ordering::SeqCst); // reboot
 }
 
+extern "C" fn on_reload(_sig: libc::c_int) {
+    // Async-signal-safe: a single atomic store; the work happens in the loop.
+    PENDING_RELOAD.store(1, Ordering::SeqCst);
+}
+
 fn install_signal_handlers() {
     unsafe {
         // Ctrl-Alt-Del → reboot.
         libc::signal(libc::SIGINT, on_ctrl_alt_del as *const () as libc::sighandler_t);
+        // SIGHUP → reload the `_*` config directories and the consoles list.
+        libc::signal(libc::SIGHUP, on_reload as *const () as libc::sighandler_t);
         // Ignore signals that would otherwise kill PID 1.
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
-        libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGTSTP, libc::SIG_IGN);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+}
+
+/// Handle a SIGHUP reload: pick up new consoles and re-apply the `_netdev`
+/// hooks to the current links. Strictly additive — never tears down a running
+/// getty or brings an interface down.
+fn do_reload() {
+    log::banner("reload (SIGHUP)");
+    tty::reload();
+    netlink::reload();
 }
 
 // ===========================================================================

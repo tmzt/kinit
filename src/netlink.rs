@@ -29,12 +29,25 @@ use std::ffi::CString;
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::log::{self, KLevel, LogSink, Status};
 use crate::proc::{self, ChildOps};
 use crate::sys;
 
 pub const NETDEV_DIR: &str = "/etc/kinit/_netdev";
+
+/// The monitor's netlink socket fd, published so [`reload`] can issue a dump
+/// from another thread (the listener loop). `-1` until the monitor binds.
+static SOCK: AtomicI32 = AtomicI32::new(-1);
+
+/// Interface indices already announced as "added", shared so the monitor
+/// classifies events and [`reload`] can reset it.
+fn seen() -> &'static Mutex<HashSet<i32>> {
+    static S: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 /// `struct rtattr` — not provided by the `libc` crate, so we declare it.
 #[repr(C)]
@@ -69,12 +82,14 @@ fn monitor_loop() {
             return;
         }
     };
+    // Publish the fd so reload() can re-dump from the listener thread.
+    SOCK.store(fd, Ordering::SeqCst);
+
     // Coldplug: enumerate existing interfaces as add events.
     if let Err(e) = request_dump(fd) {
         log::console(Status::Warn, &format!("netdev link dump failed: {e}"));
     }
 
-    let mut seen: HashSet<i32> = HashSet::new();
     let mut buf = RecvBuf([0u8; 8192]);
     loop {
         let n = unsafe {
@@ -88,7 +103,7 @@ fn monitor_loop() {
                     // Multicast overflow: we may have dropped messages, so the
                     // seen-set could be stale — re-dump to resynchronize.
                     log::kmsg(KLevel::Warning, "netlink link overflow; re-dumping");
-                    seen.clear();
+                    seen().lock().unwrap_or_else(|e| e.into_inner()).clear();
                     let _ = request_dump(fd);
                     continue;
                 }
@@ -101,7 +116,24 @@ fn monitor_loop() {
         if n == 0 {
             continue;
         }
-        unsafe { parse_messages(&buf.0[..n as usize], &mut seen) };
+        unsafe { parse_messages(&buf.0[..n as usize]) };
+    }
+}
+
+/// Re-apply the `_netdev` hooks to the current set of links (a SIGHUP reload).
+/// The seen-set is cleared and a fresh dump requested, so every present
+/// interface is re-announced as an `add` against the (possibly updated) hook
+/// directory. This only ever emits NEWLINK-derived events — it never
+/// synthesizes a remove, so no interface is brought down.
+pub fn reload() {
+    let fd = SOCK.load(Ordering::SeqCst);
+    if fd < 0 {
+        return;
+    }
+    seen().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    match request_dump(fd) {
+        Ok(()) => log::console(Status::Info, "netdev: reloaded (_netdev re-applied to current links)"),
+        Err(e) => log::console(Status::Warn, &format!("netdev reload failed: {e}")),
     }
 }
 
@@ -165,7 +197,7 @@ fn request_dump(fd: RawFd) -> std::io::Result<()> {
 }
 
 /// Walk a received buffer of concatenated netlink messages.
-unsafe fn parse_messages(buf: &[u8], seen: &mut HashSet<i32>) {
+unsafe fn parse_messages(buf: &[u8]) {
     let hdrlen = align4(std::mem::size_of::<libc::nlmsghdr>());
     let mut off = 0usize;
     while buf.len() - off >= hdrlen {
@@ -176,7 +208,7 @@ unsafe fn parse_messages(buf: &[u8], seen: &mut HashSet<i32>) {
         }
         match nlh.nlmsg_type {
             libc::RTM_NEWLINK | libc::RTM_DELLINK => {
-                handle_link(&buf[off..off + len], nlh.nlmsg_type, seen)
+                handle_link(&buf[off..off + len], nlh.nlmsg_type)
             }
             _ => {} // NLMSG_DONE / NLMSG_ERROR / others: ignore
         }
@@ -185,7 +217,7 @@ unsafe fn parse_messages(buf: &[u8], seen: &mut HashSet<i32>) {
 }
 
 /// Decode one RTM_NEWLINK/RTM_DELLINK message and dispatch the hook.
-unsafe fn handle_link(msg: &[u8], mtype: u16, seen: &mut HashSet<i32>) {
+unsafe fn handle_link(msg: &[u8], mtype: u16) {
     let hdrlen = align4(std::mem::size_of::<libc::nlmsghdr>());
     let ifi = &*(msg.as_ptr().add(hdrlen) as *const libc::ifinfomsg);
     let ifidx = ifi.ifi_index;
@@ -215,13 +247,16 @@ unsafe fn handle_link(msg: &[u8], mtype: u16, seen: &mut HashSet<i32>) {
         _ => format!("if{ifidx}"),
     };
 
-    let action = if mtype == libc::RTM_DELLINK {
-        seen.remove(&ifidx);
-        "remove"
-    } else if seen.insert(ifidx) {
-        "add"
-    } else {
-        "update"
+    let action = {
+        let mut s = seen().lock().unwrap_or_else(|e| e.into_inner());
+        if mtype == libc::RTM_DELLINK {
+            s.remove(&ifidx);
+            "remove"
+        } else if s.insert(ifidx) {
+            "add"
+        } else {
+            "update"
+        }
     };
 
     run_hook(action, &ifname, ifidx);
