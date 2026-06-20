@@ -93,6 +93,11 @@ fn run_init() -> i32 {
     // Record the boot in wtmp (and start a fresh utmp) now that /run exists.
     utmp::boot();
 
+    // Split off the TTY allocator early — as soon as /dev and the reaper exist
+    // — so a console login is available immediately rather than waiting for the
+    // (possibly slow) sequential init scripts to drain.
+    tty::spawn_allocator();
+
     // ---- Stage 1b: the IPC control channel (now that /run exists) ----
     let channel = match Channel::create_pid1() {
         Ok(c) => {
@@ -116,9 +121,8 @@ fn run_init() -> i32 {
     netlink::spawn_monitor();
     let _parallel = exec::spawn_parallel_queue();
 
-    // ---- Stage 3: daemons + the TTY allocator (concurrent) ----
+    // ---- Stage 3: daemons (the TTY allocator was already started early) ----
     supervise::start_all();
-    tty::spawn_allocator();
 
     log::banner("system ready — entering supervisor listener");
     log::kmsg(KLevel::Notice, "kinit reached multi-user supervisor loop");
@@ -180,11 +184,11 @@ fn stop_daemon(name: &str) {
 
 /// Boot the rest of the system when the IPC channel could not be created.
 fn boot_services_without_ipc() {
+    // TTY allocator was already started early by run_init.
     exec::run_sequential_queue();
     netlink::spawn_monitor();
     let _ = exec::spawn_parallel_queue();
     supervise::start_all();
-    tty::spawn_allocator();
     log::banner("system ready — IPC degraded (signal-only control)");
 }
 

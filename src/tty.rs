@@ -1,6 +1,8 @@
 //! TTY allocator (Agent Alpha).
 //!
-//! Launched concurrently with the parallel queue. For each configured console
+//! Split off early in boot (right after the early mounts, before the sequential
+//! queue) so a console login is available immediately rather than blocking on
+//! the init scripts. For each configured console
 //! it resolves the device (following a symlink with `read_link`), classifies
 //! it, configures `termios` per class, and respawns a root shell forever:
 //!
